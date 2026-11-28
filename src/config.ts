@@ -189,6 +189,12 @@ export type Settings = {
   sdScheduler: string;
   sdStyle: string;
   sdSeed: string; // пусто = случайный
+  cloudEnabled: boolean; // режим «Облако»
+  cloudUrl: string;
+  cloudKey: string;
+  cloudSdSize: number;
+  cloudSdSteps: number;
+  cloudSdCfg: number;
 };
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -210,4 +216,10 @@ export const DEFAULT_SETTINGS: Settings = {
   sdScheduler: 'discrete',
   sdStyle: 'digital',
   sdSeed: '',
+  cloudEnabled: false,
+  cloudUrl: '',
+  cloudKey: '',
+  cloudSdSize: 1024,
+  cloudSdSteps: 25,
+  cloudSdCfg: 6,
 };

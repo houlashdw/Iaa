@@ -10,7 +10,9 @@ import {
 } from 'react-native';
 import * as DocumentPicker from 'expo-document-picker';
 import { activateKeepAwakeAsync, deactivateKeepAwake } from 'expo-keep-awake';
-import { PRESETS, SD_PRESETS, SdProfile } from './config';
+import { PRESETS, SD_PRESETS, SdProfile, Settings } from './config';
+import CloudFields from './CloudFields';
+import { normalizeCloudUrl } from './cloud';
 import {
   DownloadHandle,
   ModelFile,
@@ -34,6 +36,9 @@ type Props = {
   refresh: () => Promise<void>;
   applySdProfile: (p: SdProfile) => void;
   onStart: () => void;
+  settings: Settings;
+  onSettingsChange: (s: Settings) => void;
+  onStartCloud: () => void;
 };
 
 type Job = { kind: 'model' | 'mmproj' | 'sd'; url: string; profile?: SdProfile };
@@ -136,6 +141,7 @@ export default function SetupScreen(p: Props) {
 
   const have = (n: string | null) => !!n && p.files.some((f) => f.name === n);
   const ready = have(p.modelFile) && have(p.mmprojFile);
+  const cloudReady = !('error' in normalizeCloudUrl(p.settings.cloudUrl)) && !!p.settings.cloudKey.trim();
   const pct = progress && progress.t > 0 ? progress.w / progress.t : 0;
 
   return (
@@ -148,6 +154,31 @@ export default function SetupScreen(p: Props) {
         Локальная модель с поддержкой изображений. Всё работает на телефоне, без интернета
         (интернет нужен только чтобы скачать модель).
         {free != null ? ` Свободно: ${formatBytes(free)}.` : ''}
+      </Text>
+
+      <View style={S.card}>
+        <Text style={S.h2}>Облако (быстрее, нужен сервер)</Text>
+        <Text style={S.dim}>
+          Чат и рисование выполняет твой сервер на GPU (см. cloud/README.md). Модели на телефон
+          скачивать не нужно, но нужен интернет. Фото и запросы уходят на сервер.
+        </Text>
+        <CloudFields
+          url={p.settings.cloudUrl}
+          keyValue={p.settings.cloudKey}
+          setUrl={(v) => p.onSettingsChange({ ...p.settings, cloudUrl: v })}
+          setKey={(v) => p.onSettingsChange({ ...p.settings, cloudKey: v })}
+        />
+        <Pressable
+          disabled={!cloudReady || !!busy}
+          onPress={p.onStartCloud}
+          style={[S.btn, { marginTop: 12 }, !cloudReady || busy ? S.disabled : null]}
+        >
+          <Text style={S.btnText}>Запустить чат в облаке</Text>
+        </Pressable>
+      </View>
+
+      <Text style={[S.dim, { marginTop: 16, marginHorizontal: 4 }]}>
+        Или локально на телефоне (без интернета):
       </Text>
 
       <View style={S.card}>
@@ -324,7 +355,7 @@ export default function SetupScreen(p: Props) {
         onPress={p.onStart}
         style={[S.btn, { marginTop: 16 }, !ready || busy ? S.disabled : null]}
       >
-        <Text style={S.btnText}>Запустить чат</Text>
+        <Text style={S.btnText}>Запустить чат (локально)</Text>
       </Pressable>
       {!ready ? (
         <Text style={[S.dim, { marginTop: 8 }]}>

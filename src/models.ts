@@ -191,7 +191,12 @@ export async function loadState(): Promise<SavedState> {
               ? { imageMaxTokens: DEFAULT_SETTINGS.imageMaxTokens }
               : {}),
           }
-        : { ...DEFAULT_SETTINGS, systemPrompt: j.settings?.systemPrompt ?? DEFAULT_SETTINGS.systemPrompt };
+        : {
+            ...DEFAULT_SETTINGS,
+            systemPrompt: j.settings?.systemPrompt ?? DEFAULT_SETTINGS.systemPrompt,
+            cloudUrl: j.settings?.cloudUrl ?? '',
+            cloudKey: j.settings?.cloudKey ?? '',
+          };
     return {
       modelFile: j.modelFile ?? null,
       mmprojFile: j.mmprojFile ?? null,

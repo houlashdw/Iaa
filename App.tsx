@@ -4,6 +4,7 @@ import { StatusBar } from 'expo-status-bar';
 import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { DEFAULT_SETTINGS, Settings } from './src/config';
 import { unloadModel } from './src/engine';
+import { normalizeCloudUrl } from './src/cloud';
 import { ModelFile, listModelFiles, loadState, saveState } from './src/models';
 import SetupScreen from './src/SetupScreen';
 import ChatScreen from './src/ChatScreen';
@@ -78,7 +79,35 @@ function Root() {
               sdScheduler: pr.scheduler,
             }))
           }
-          onStart={() => setScreen('chat')}
+          settings={settings}
+          onSettingsChange={setSettings}
+          onStart={() => {
+            setSettings((cur) => ({ ...cur, cloudEnabled: false }));
+            setScreen('chat');
+          }}
+          onStartCloud={() => {
+            setSettings((cur) => {
+              const n = normalizeCloudUrl(cur.cloudUrl);
+              return {
+                ...cur,
+                cloudEnabled: true,
+                cloudUrl: 'url' in n ? n.url : cur.cloudUrl,
+                cloudKey: cur.cloudKey.trim(),
+              };
+            });
+            setScreen('chat');
+          }}
+        />
+      ) : settings.cloudEnabled ? (
+        <ChatScreen
+          cloud
+          modelUri=""
+          mmprojUri=""
+          sdUri={null}
+          modelName={`Облако · ${settings.cloudUrl.replace(/^https:\/\//, '')}`}
+          settings={settings}
+          onSettingsChange={setSettings}
+          onBack={() => setScreen('setup')}
         />
       ) : model && proj ? (
         <ChatScreen

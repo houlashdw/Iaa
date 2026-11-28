@@ -34,10 +34,12 @@ import {
   unloadModel,
 } from './engine';
 import { cancelDrawing, drawImage, releaseDrawer } from './sd';
+import { CloudAborted, cloudChat, cloudDraw, composeCloudPrompt } from './cloud';
 import SettingsModal from './SettingsModal';
 import { C, S } from './theme';
 
 type Props = {
+  cloud?: boolean;
   modelUri: string;
   mmprojUri: string;
   sdUri: string | null;
@@ -115,7 +117,9 @@ async function prepareImage(
 }
 
 export default function ChatScreen(p: Props) {
-  const [phase, setPhase] = useState<'loading' | 'ready' | 'error'>('loading');
+  const cloud = !!p.cloud;
+  const abortRef = useRef<AbortController | null>(null);
+  const [phase, setPhase] = useState<'loading' | 'ready' | 'error'>(cloud ? 'ready' : 'loading');
   const [loadError, setLoadError] = useState('');
   const [visionOk, setVisionOk] = useState(true);
   const [messages, setMessages] = useState<ChatMsg[]>([]);
@@ -160,7 +164,10 @@ export default function ChatScreen(p: Props) {
     [p.modelUri, p.mmprojUri],
   );
 
+  useEffect(() => () => abortRef.current?.abort(), []);
+
   useEffect(() => {
+    if (cloud) return;
     load(p.settings);
     // загружаем один раз при открытии экрана
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -170,7 +177,7 @@ export default function ChatScreen(p: Props) {
     try {
       const room = MAX_IMAGES - pending.length;
       const uris: string[] = [];
-      for (const a of assets.slice(0, Math.max(room, 0))) uris.push(await prepareImage(a, maxSideFor(p.settings.imageMaxTokens)));
+      for (const a of assets.slice(0, Math.max(room, 0))) uris.push(await prepareImage(a, cloud ? 1024 : maxSideFor(p.settings.imageMaxTokens)));
       setPending((cur) => [...cur, ...uris]);
     } catch (e: any) {
       Alert.alert('Не удалось обработать картинку', String(e?.message ?? e));
@@ -230,20 +237,27 @@ export default function ChatScreen(p: Props) {
     await activateKeepAwakeAsync('gen');
     const patch = patchFor(asst.id);
     try {
-      if (!isLoaded()) {
+      if (!cloud && !isLoaded()) {
         setStatus('Загружаю модель…');
         await ensureLoaded();
       }
-      setStatus(readingStatus);
+      setStatus(cloud ? 'Жду ответ сервера… (первый запрос после паузы может занять до минуты)' : readingStatus);
       let tFirst = 0;
-      const r = await generate(history, p.settings, (acc, count) => {
+      const ctl = new AbortController();
+      abortRef.current = ctl;
+      const gen = cloud
+        ? (h: ChatMsg[], s: Settings, cb: (a: string, c: number) => void, tp: number) =>
+            cloudChat(h, s, cb, ctl.signal, tp)
+        : (h: ChatMsg[], s: Settings, cb: (a: string, c: number) => void, tp: number) =>
+            generate(h, s, cb, tp, setStatus);
+      const r = await gen(history, p.settings, (acc, count) => {
         const now = Date.now();
         if (count === 1) tFirst = now;
         let stats: string | undefined;
         if (count >= 4 && now > tFirst) {
           const rate = (count - 1) / ((now - tFirst) / 1000);
           stats = `${rate.toFixed(1)} ток/с…`;
-          if (count >= 10 && rate < 1) {
+          if (!cloud && count >= 10 && rate < 1) {
             setSlow(
               `Очень медленно (${rate.toFixed(1)} ток/с). Скорее всего, модели не хватает свободной памяти. ` +
                 'Закрой другие приложения или выбери модель 4B.',
@@ -253,15 +267,16 @@ export default function ChatScreen(p: Props) {
           }
         }
         patch((m) => ({ ...m, text: acc, stats }));
-      }, 0.9, setStatus);
+      }, 0.9);
       patch((m) => ({ ...m, text: r.text || m.text, stats: r.stats }));
     } catch (e: any) {
       const msg = String(e?.message ?? e);
       const hint = /context|ctx|n_ctx|kv/i.test(msg)
         ? '\nКонтекст заполнен. Начни новый чат или увеличь размер контекста в настройках.'
         : '';
-      patch((m) => ({ ...m, text: `⚠️ ${msg}${hint}` }));
+      patch((m) => ({ ...m, text: m.text && e instanceof CloudAborted ? m.text : `⚠️ ${msg}${cloud ? '' : hint}` }));
     } finally {
+      abortRef.current = null;
       setGenerating(false);
       deactivateKeepAwake('gen');
     }
@@ -284,27 +299,30 @@ export default function ChatScreen(p: Props) {
     setInput('');
     const needEnhance = enhance && !looksLikeEnglishPrompt(request);
     // этапы: [улучшатель] -> загрузка художника -> рисование
-    phasePlan.current = { i: 0, n: (needEnhance ? 1 : 0) + 2 };
+    phasePlan.current = { i: 0, n: (needEnhance ? 1 : 0) + (cloud ? 1 : 2) };
     await renderImage(asst.id, async () => {
       let prompt = request;
       if (needEnhance) {
-        if (!isLoaded()) {
+        if (!cloud && !isLoaded()) {
           setStatus('Загружаю языковую модель для промпта…');
           await ensureLoaded();
         }
-        phaseStatus('Модель пишет промпт для художника…');
-        const r = await generate(
-          [{ id: 'enh', role: 'user', text: request, images: [] }],
-          {
-            ...p.settings,
-            systemPrompt: PROMPT_ENHANCER_SYSTEM,
-            maxNewTokens: 100,
-            temperature: 0.9,
-          },
-          () => {},
-          0.95,
-          setStatus,
-        );
+        phaseStatus(cloud ? 'Облачная модель пишет промпт для художника…' : 'Модель пишет промпт для художника…');
+        const enhHistory: ChatMsg[] = [{ id: 'enh', role: 'user', text: request, images: [] }];
+        const enhSettings = {
+          ...p.settings,
+          systemPrompt: PROMPT_ENHANCER_SYSTEM,
+          maxNewTokens: 100,
+          temperature: 0.9,
+        };
+        let r: { text: string; stats: string };
+        if (cloud) {
+          const ctl = new AbortController();
+          abortRef.current = ctl;
+          r = await cloudChat(enhHistory, enhSettings, () => {}, ctl.signal, 0.95);
+        } else {
+          r = await generate(enhHistory, enhSettings, () => {}, 0.95, setStatus);
+        }
         const cleaned = r.text
           .replace(/<think>[\s\S]*?<\/think>/g, '')
           .replace(/^\s*prompt\s*:\s*/i, '')
@@ -316,14 +334,17 @@ export default function ChatScreen(p: Props) {
         }
       }
       const style = DRAW_STYLES.find((x) => x.id === p.settings.sdStyle) ?? DRAW_STYLES[0];
+      if (cloud) return composeCloudPrompt(prompt, style.suffix);
       return style.suffix ? `${prompt}, ${style.suffix}` : prompt;
     });
   };
 
   /** Ещё один вариант с тем же финальным промптом (новый seed), без повторного вызова LLM. */
+  const canDraw = cloud || !!p.sdUri;
+
   const redraw = async (finalPrompt: string) => {
-    if (generating || phase !== 'ready' || !p.sdUri) return;
-    phasePlan.current = { i: 0, n: 2 };
+    if (generating || phase !== 'ready' || !canDraw) return;
+    phasePlan.current = { i: 0, n: cloud ? 1 : 2 };
     const asst: ChatMsg = { id: uid(), role: 'assistant', text: '', images: [] };
     setMessages((cur) => [...cur, asst]);
     await renderImage(asst.id, async () => finalPrompt, true);
@@ -339,43 +360,74 @@ export default function ChatScreen(p: Props) {
     setSlow(null);
     await activateKeepAwakeAsync('gen');
     const patch = patchFor(asstId);
+    let timer: ReturnType<typeof setInterval> | null = null;
     try {
       const finalPrompt = await getPrompt();
       const style = DRAW_STYLES.find((x) => x.id === p.settings.sdStyle) ?? DRAW_STYLES[0];
       const negative = [p.settings.sdNegative, style.negative].filter(Boolean).join(', ');
       patch((m) => ({ ...m, text: `🎨 ${finalPrompt}`, drawPrompt: finalPrompt }));
-      if (keepLlm) {
-        phaseStatus('Загружаю художника (языковая модель остаётся в памяти)…');
-      } else {
-        phaseStatus('Выгружаю языковую модель и загружаю художника…');
-        await unloadModel();
-      }
       await ensureGallery();
       const out = `${GALLERY_DIR}gen-${Date.now()}.png`;
       const fixed = parseInt((p.settings.sdSeed ?? '').trim(), 10);
-      const seed =
+      let seed =
         !fromRedraw && isFinite(fixed) && fixed >= 0
           ? fixed
           : Math.floor(Math.random() * 2147483647);
-      await drawImage({
-        seed,
-        modelUri: p.sdUri as string,
-        prompt: finalPrompt,
-        negative,
-        size: p.settings.sdSize,
-        steps: p.settings.sdSteps,
-        cfg: p.settings.sdCfg,
-        threads: p.settings.nThreads,
-        outUri: out,
-        sampler: p.settings.sdSampler,
-        scheduler: p.settings.sdScheduler,
-        filter: style.filter ?? '',
-        onProgress: (step, steps) => {
-          const n = phasePlan.current.n;
-          phasePlan.current.i = n;
-          setStatus(`[${n}/${n}] Рисую: шаг ${step} из ${steps}…`);
-        },
-      });
+      if (cloud) {
+        const n = phasePlan.current.n;
+        phasePlan.current.i = n;
+        const t0 = Date.now();
+        const tick = () =>
+          setStatus(
+            `[${n}/${n}] Рисую в облаке… ${Math.round((Date.now() - t0) / 1000)} с ` +
+              '(первый запрос может занять до минуты)',
+          );
+        tick();
+        timer = setInterval(tick, 1000);
+        const ctl = new AbortController();
+        abortRef.current = ctl;
+        const r = await cloudDraw(
+          p.settings,
+          {
+            prompt: finalPrompt,
+            negative,
+            width: p.settings.cloudSdSize,
+            height: p.settings.cloudSdSize,
+            steps: p.settings.cloudSdSteps,
+            guidance: p.settings.cloudSdCfg,
+            seed,
+            outUri: out,
+          },
+          ctl.signal,
+        );
+        seed = r.seed;
+      } else {
+        if (keepLlm) {
+          phaseStatus('Загружаю художника (языковая модель остаётся в памяти)…');
+        } else {
+          phaseStatus('Выгружаю языковую модель и загружаю художника…');
+          await unloadModel();
+        }
+        await drawImage({
+          seed,
+          modelUri: p.sdUri as string,
+          prompt: finalPrompt,
+          negative,
+          size: p.settings.sdSize,
+          steps: p.settings.sdSteps,
+          cfg: p.settings.sdCfg,
+          threads: p.settings.nThreads,
+          outUri: out,
+          sampler: p.settings.sdSampler,
+          scheduler: p.settings.sdScheduler,
+          filter: style.filter ?? '',
+          onProgress: (step, steps) => {
+            const n = phasePlan.current.n;
+            phasePlan.current.i = n;
+            setStatus(`[${n}/${n}] Рисую: шаг ${step} из ${steps}…`);
+          },
+        });
+      }
       patch((m) => ({
         ...m,
         text: `🎨 ${finalPrompt}`,
@@ -386,7 +438,9 @@ export default function ChatScreen(p: Props) {
     } catch (e: any) {
       patch((m) => ({ ...m, text: `⚠️ ${String(e?.message ?? e)}` }));
     } finally {
-      await releaseDrawer(); // отдаём память обратно под чат
+      if (timer) clearInterval(timer);
+      abortRef.current = null;
+      if (!cloud) await releaseDrawer(); // отдаём память обратно под чат
       setDrawing(false);
       setGenerating(false);
       deactivateKeepAwake('gen');
@@ -408,7 +462,7 @@ export default function ChatScreen(p: Props) {
   };
 
   const toggleDraw = () => {
-    if (!p.sdUri) {
+    if (!canDraw) {
       Alert.alert(
         'Нет модели-художника',
         'Вернись на экран «Модели», скачай художника (SD-Turbo) и отметь его.',
@@ -486,7 +540,7 @@ export default function ChatScreen(p: Props) {
             >
               <Text style={S.btn2Text}>Сохранить в галерею</Text>
             </Pressable>
-            {item.drawPrompt && p.sdUri ? (
+            {item.drawPrompt && canDraw ? (
               <Pressable
                 onPress={() => redraw(item.drawPrompt as string)}
                 disabled={generating}
@@ -582,7 +636,7 @@ export default function ChatScreen(p: Props) {
           {drawMode ? (
             <Pressable onPress={() => setEnhance((v) => !v)} style={{ marginBottom: 6 }}>
               <Text style={S.dim}>
-                🎨 Режим рисования ({p.settings.sdSize}px, {p.settings.sdSteps} шагов). Модель
+                🎨 Режим рисования ({cloud ? p.settings.cloudSdSize : p.settings.sdSize}px, {cloud ? p.settings.cloudSdSteps : p.settings.sdSteps} шагов). Модель
                 пишет промпт за тебя: {enhance ? 'ВКЛ' : 'ВЫКЛ'} (нажми, чтобы переключить).
                 Готовый английский промпт (от 12 слов) пропускает этот шаг. Если выключено, пиши по-английски.
               </Text>
@@ -670,7 +724,7 @@ export default function ChatScreen(p: Props) {
             />
             {generating ? (
               <Pressable
-                onPress={() => (drawing ? cancelDrawing() : stopGeneration())}
+                onPress={() => (cloud ? abortRef.current?.abort() : drawing ? cancelDrawing() : stopGeneration())}
                 style={[S.btn, { marginLeft: 6 }]}
               >
                 <Text style={S.btnText}>■</Text>
@@ -687,10 +741,12 @@ export default function ChatScreen(p: Props) {
       <SettingsModal
         key={showSettings ? 'open' : 'closed'}
         visible={showSettings}
+        cloud={cloud}
         settings={p.settings}
         onClose={() => setShowSettings(false)}
         onSave={(ns) => {
           const reload =
+            !cloud &&
             ns.nCtx !== p.settings.nCtx ||
             ns.nThreads !== p.settings.nThreads ||
             ns.nUbatch !== p.settings.nUbatch ||

@@ -1,11 +1,14 @@
 import React, { useState } from 'react';
 import { Modal, Pressable, ScrollView, Text, TextInput, View } from 'react-native';
 import { DEFAULT_SETTINGS, SD_PRESETS, Settings } from './config';
+import CloudFields from './CloudFields';
+import { normalizeCloudUrl } from './cloud';
 import { C, S } from './theme';
 
 type Props = {
   visible: boolean;
   settings: Settings;
+  cloud?: boolean;
   onClose: () => void;
   onSave: (s: Settings) => void;
 };
@@ -31,7 +34,7 @@ function Toggle(p: { label: string; hint: string; on: boolean; set: (v: boolean)
   );
 }
 
-export default function SettingsModal({ visible, settings, onClose, onSave }: Props) {
+export default function SettingsModal({ visible, settings, cloud = false, onClose, onSave }: Props) {
   const [sys, setSys] = useState(settings.systemPrompt);
   const [ctx, setCtx] = useState(String(settings.nCtx));
   const [thr, setThr] = useState(String(settings.nThreads));
@@ -49,6 +52,12 @@ export default function SettingsModal({ visible, settings, onClose, onSave }: Pr
   const [sdSampler, setSdSampler] = useState(settings.sdSampler);
   const [sdSched, setSdSched] = useState(settings.sdScheduler);
   const [sdSeed, setSdSeed] = useState(settings.sdSeed ?? '');
+
+  const [cUrl, setCUrl] = useState(settings.cloudUrl);
+  const [cKey, setCKey] = useState(settings.cloudKey);
+  const [cSize, setCSize] = useState(String(settings.cloudSdSize));
+  const [cSteps, setCSteps] = useState(String(settings.cloudSdSteps));
+  const [cCfg, setCCfg] = useState(String(settings.cloudSdCfg));
 
   const field = (
     label: string,
@@ -71,7 +80,14 @@ export default function SettingsModal({ visible, settings, onClose, onSave }: Pr
   );
 
   const save = () => {
+    const nu = normalizeCloudUrl(cUrl);
     onSave({
+      ...settings,
+      cloudUrl: 'url' in nu ? nu.url : cUrl.trim(),
+      cloudKey: cKey.trim(),
+      cloudSdSize: Math.round(num(cSize, DEFAULT_SETTINGS.cloudSdSize, 512, 1536) / 64) * 64,
+      cloudSdSteps: Math.round(num(cSteps, DEFAULT_SETTINGS.cloudSdSteps, 1, 60)),
+      cloudSdCfg: num(cCfg, DEFAULT_SETTINGS.cloudSdCfg, 0, 20),
       systemPrompt: sys,
       nCtx: Math.round(num(ctx, DEFAULT_SETTINGS.nCtx, 1024, 16384)),
       nThreads: Math.round(num(thr, DEFAULT_SETTINGS.nThreads, 1, 8)),
@@ -110,6 +126,8 @@ export default function SettingsModal({ visible, settings, onClose, onSave }: Pr
         />
         {field('Температура', '0 = строго, 1 = творчески', temp, setTemp)}
         {field('Макс. длина ответа (токены)', 'Чем больше, тем дольше ждать', maxNew, setMaxNew)}
+        {cloud ? null : (
+          <>
         {field(
           'Размер контекста',
           'Память чата. Применится с перезагрузкой модели (1024–16384)',
@@ -146,6 +164,19 @@ export default function SettingsModal({ visible, settings, onClose, onSave }: Pr
           on={lazy}
           set={setLazy}
         />
+          </>
+        )}
+        {cloud ? (
+          <>
+            <Text style={[S.h2, { marginTop: 24 }]}>Облако</Text>
+            <CloudFields url={cUrl} keyValue={cKey} setUrl={setCUrl} setKey={setCKey} />
+            <Text style={[S.h2, { marginTop: 24 }]}>Рисование в облаке</Text>
+            {field('Размер картинки (px)', 'SDXL: 1024 по умолчанию (512–1536, кратно 64). Меньше = быстрее', cSize, setCSize)}
+            {field('Шаги', 'SDXL: 25 по умолчанию. Меньше = быстрее', cSteps, setCSteps)}
+            {field('CFG (следование описанию)', 'SDXL: около 6', cCfg, setCCfg)}
+          </>
+        ) : (
+          <>
         <Text style={[S.h2, { marginTop: 24 }]}>Рисование</Text>
         <Text style={[S.text, { marginTop: 12 }]}>Держать модель в памяти при рисовании</Text>
         <Text style={S.dim}>
@@ -194,6 +225,9 @@ export default function SettingsModal({ visible, settings, onClose, onSave }: Pr
         ) : null}
         {field('Шаги', 'Для SD-Turbo 1–4. Больше шагов = дольше', sdSteps, setSdSteps)}
         {field('CFG (следование описанию)', 'Для SD-Turbo 1.0. Для обычных SD 1.5 — 6–8', sdCfg, setSdCfg)}
+          </>
+        )}
+        {cloud ? <Text style={[S.h2, { marginTop: 24 }]}>Рисование: общее</Text> : null}
         {field('Seed (пусто = случайный)', 'Число для повторяемости. «Ещё вариант» всегда берёт новый случайный', sdSeed, setSdSeed)}
         <Text style={[S.text, { marginTop: 12 }]}>Негативный промпт</Text>
         <TextInput

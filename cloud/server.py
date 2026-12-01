@@ -16,9 +16,15 @@ Engine choice (chat): llama.cpp `llama-server` with Qwen3-VL GGUF + mmproj.
   * Same GGUF family the Android app already uses, so behaviour matches the on-phone model.
   * Native vision support (--mmproj) and an OpenAI-compatible SSE API, which we proxy.
   * Separate process => the VRAM is really freed when we kill it (needed for the swap).
-Engine choice (images): diffusers StableDiffusionXLPipeline, SDXL base 1.0 in fp16 with the
-  fp16-fix VAE (the stock SDXL VAE gives black images in fp16). OpenRAIL++-M license, general
-  purpose, ~7 GB, no bf16 needed. Override with IMAGE_MODEL (any SDXL-format diffusers repo).
+Engine choice (images): diffusers, switchable with IMAGE_MODEL (see IMAGE_MODELS below):
+  klein  (default) FLUX.2 [klein] 4B, Apache 2.0, distilled (4 steps), natural-language prompts,
+                   far fewer anatomy / duplicated-subject artifacts than SDXL; bf16 weights, run with
+                   model CPU offload so it fits 16 GB.
+  zimage Z-Image-Turbo 6B, Apache 2.0, 8 steps, strong photorealism and text; needs ~20 GB of RAM.
+  sdxl   SDXL 1.0 base fp16 + fp16-fix VAE (tag-like prompts, <=77 tokens). Lightest (~7 GB),
+                   works everywhere; "high" quality adds an upscale x1.5 + img2img refine pass.
+  Any other value is treated as a Hugging Face repo id of an SDXL-format model.
+Request field `quality`: "fast" (default) | "high" (more steps / hires refine, slower).
 
 VRAM strategy (env GPU_MODE=auto|split|swap):
   split: >=2 GPUs. llama-server pinned to GPU 0, diffusers on GPU 1. Both stay resident.
@@ -54,7 +60,8 @@ CHAT_MMPROJ = os.environ.get("CHAT_MMPROJ", "")    # path to mmproj .gguf
 CHAT_CTX = int(os.environ.get("CHAT_CTX", "8192"))
 CHAT_NAME = os.environ.get("CHAT_NAME", "qwen3-vl")
 LLAMA_EXTRA = os.environ.get("LLAMA_EXTRA_ARGS", "")  # e.g. "--image-max-tokens 1024"
-IMAGE_MODEL = os.environ.get("IMAGE_MODEL", "stabilityai/stable-diffusion-xl-base-1.0")
+IMAGE_MODEL = os.environ.get("IMAGE_MODEL", "klein").strip() or "klein"
+IMAGE_DTYPE = os.environ.get("IMAGE_DTYPE", "auto").lower()  # auto | fp16 | bf16
 IMAGE_VAE = os.environ.get("IMAGE_VAE", "madebyollin/sdxl-vae-fp16-fix")
 IMAGE_KEEP_CPU = os.environ.get("IMAGE_KEEP_CPU", "0") == "1"  # swap mode: park pipe in RAM
 GPU_MODE = os.environ.get("GPU_MODE", "auto")
@@ -75,6 +82,42 @@ MODE = GPU_MODE if GPU_MODE in ("split", "swap") else ("split" if N_GPUS >= 2 el
 IMG_DEVICE = "cuda:1" if MODE == "split" else "cuda:0"
 
 
+# ---------------------------------------------------------------- image model registry
+# kind: sdxl | flux2 | zimage.  offload: weights live in RAM and move to the GPU per component
+# (needed to fit 16 GB). distilled: guidance is fixed, client steps/guidance are clamped.
+# steps/high_steps: default step counts for quality fast/high. refine: hires img2img pass in "high".
+IMAGE_MODELS = {
+    "klein": dict(
+        repo="black-forest-labs/FLUX.2-klein-4B", kind="flux2", dtype="bf16", offload=True,
+        distilled=True, steps=4, high_steps=8, guidance=1.0, max_steps=12, max_pixels=1280 * 1280,
+        refine=False, prompt_style="natural", max_prompt_words=120,
+        label="FLUX.2 klein 4B (Apache 2.0)"),
+    "zimage": dict(
+        repo="Tongyi-MAI/Z-Image-Turbo", kind="zimage", dtype="bf16", offload=True,
+        distilled=True, steps=8, high_steps=10, guidance=0.0, max_steps=12, max_pixels=1280 * 1280,
+        refine=False, prompt_style="natural", max_prompt_words=100,
+        label="Z-Image Turbo 6B (Apache 2.0)"),
+    "sdxl": dict(
+        repo="stabilityai/stable-diffusion-xl-base-1.0", kind="sdxl", dtype="fp16", offload=False,
+        distilled=False, steps=28, high_steps=32, guidance=5.5, max_steps=60, max_pixels=1536 * 1536,
+        refine=True, prompt_style="tags", max_prompt_words=55,
+        label="SDXL 1.0 base (OpenRAIL++-M)"),
+}
+IMAGE_MODELS["flux2-klein"] = IMAGE_MODELS["klein"]
+IMAGE_MODELS["z-image"] = IMAGE_MODELS["zimage"]
+
+
+def resolve_image_model(name: str) -> dict:
+    spec = IMAGE_MODELS.get(name.lower())
+    if spec is None:  # custom SDXL-format repo id
+        spec = dict(IMAGE_MODELS["sdxl"], repo=name, label=name)
+    return spec
+
+
+IMG = resolve_image_model(IMAGE_MODEL)
+IMG_ID = IMAGE_MODEL if IMAGE_MODEL.lower() in IMAGE_MODELS else "custom"
+
+
 def log(*a):
     print(time.strftime("[%H:%M:%S]"), *a, file=sys.stderr, flush=True)
 
@@ -93,6 +136,8 @@ class Gpu:
         self.proc = None            # llama-server subprocess
         self.pipe = None            # diffusers pipeline
         self.pipe_on_gpu = False
+        self.refiner = None
+        self.offloaded = False
         self.state_lock = asyncio.Lock()   # guards load/unload transitions
         # swap mode: one request at a time uses the GPU (held for the whole stream)
         self.gpu_lock = asyncio.Lock()
@@ -148,43 +193,81 @@ class Gpu:
             self.proc = None
 
     # ---- image pipeline
+    def _dtype(self):
+        import torch
+        want = IMAGE_DTYPE if IMAGE_DTYPE in ("fp16", "bf16") else IMG["dtype"]
+        # T4/P100 have no native bf16: PyTorch emulates it (slower but numerically safe)
+        return torch.float16 if want == "fp16" else torch.bfloat16
+
     def _load_pipe_sync(self):
         import torch
-        from diffusers import AutoencoderKL, DPMSolverMultistepScheduler, StableDiffusionXLPipeline
-        log("loading image model", IMAGE_MODEL)
-        kw = dict(torch_dtype=torch.float16, use_safetensors=True)
-        try:
-            vae = AutoencoderKL.from_pretrained(IMAGE_VAE, torch_dtype=torch.float16)
-            kw["vae"] = vae
-        except Exception as e:  # keep going, but fp16 VAE may produce black images
-            log("VAE load failed, using the model's own VAE:", e)
-        try:
-            pipe = StableDiffusionXLPipeline.from_pretrained(IMAGE_MODEL, variant="fp16", **kw)
-        except Exception:
-            pipe = StableDiffusionXLPipeline.from_pretrained(IMAGE_MODEL, **kw)
-        pipe.scheduler = DPMSolverMultistepScheduler.from_config(
-            pipe.scheduler.config, algorithm_type="sde-dpmsolver++", use_karras_sigmas=True)
+        dtype = self._dtype()
+        repo = IMG["repo"]
+        log("loading image model", repo, "kind", IMG["kind"], "dtype", dtype)
+        if IMG["kind"] == "sdxl":
+            from diffusers import AutoencoderKL, DPMSolverMultistepScheduler, StableDiffusionXLPipeline
+            kw = dict(torch_dtype=dtype, use_safetensors=True)
+            try:  # stock SDXL VAE gives black images in fp16: use the fp16-fix VAE
+                kw["vae"] = AutoencoderKL.from_pretrained(IMAGE_VAE, torch_dtype=dtype)
+            except Exception as e:
+                log("VAE load failed, using the model's own VAE:", e)
+            try:
+                pipe = StableDiffusionXLPipeline.from_pretrained(repo, variant="fp16", **kw)
+            except Exception:
+                pipe = StableDiffusionXLPipeline.from_pretrained(repo, **kw)
+            pipe.scheduler = DPMSolverMultistepScheduler.from_config(
+                pipe.scheduler.config, algorithm_type="sde-dpmsolver++", use_karras_sigmas=True)
+        else:
+            from diffusers import DiffusionPipeline
+            pipe = DiffusionPipeline.from_pretrained(repo, torch_dtype=dtype)
         pipe.set_progress_bar_config(disable=True)
         try:
             pipe.vae.enable_tiling()  # keeps VAE decode memory low for big images
         except Exception:
             pass
         self.pipe = pipe
+        self.refiner = None
+
+    def _refiner_sync(self):
+        """img2img pipeline sharing all weights with the base pipe (SDXL only)."""
+        if self.refiner is None:
+            from diffusers import StableDiffusionXLImg2ImgPipeline
+            self.refiner = StableDiffusionXLImg2ImgPipeline.from_pipe(self.pipe)
+            self.refiner.set_progress_bar_config(disable=True)
+        return self.refiner
+
+    def _enable_offload(self):
+        try:
+            self.pipe.enable_model_cpu_offload(device=IMG_DEVICE)
+        except TypeError:
+            self.pipe.enable_model_cpu_offload(gpu_id=int(IMG_DEVICE.split(":")[1]))
 
     def _pipe_to_gpu_sync(self):
         if self.pipe is None:
             self._load_pipe_sync()
-        if not self.pipe_on_gpu:
+            self.offloaded = False
+        if IMG["offload"]:
+            if not self.offloaded:
+                self._enable_offload()
+                self.offloaded = True
+            self.pipe_on_gpu = True  # components visit the GPU only while running
+        elif not self.pipe_on_gpu:
             self.pipe.to(IMG_DEVICE)
             self.pipe_on_gpu = True
 
     def _free_pipe_sync(self):
         import torch
         if self.pipe is not None:
-            if IMAGE_KEEP_CPU and MODE == "swap":
+            if IMG["offload"]:
+                try:
+                    self.pipe.maybe_free_model_hooks()  # weights stay in RAM, VRAM is released
+                except Exception:
+                    pass
+            elif IMAGE_KEEP_CPU and MODE == "swap":
                 self.pipe.to("cpu")
             else:
                 self.pipe = None
+                self.refiner = None
             self.pipe_on_gpu = False
         gc.collect()
         torch.cuda.empty_cache()
@@ -237,14 +320,27 @@ app = FastAPI(title="Vision Chat cloud", lifespan=lifespan)
 async def health():
     state = "image" if gpu.pipe_on_gpu else ("chat" if gpu.llama_alive() else "idle")
     return {"status": "ok", "mode": MODE, "gpus": N_GPUS, "gpu_state": state,
-            "chat_model": CHAT_NAME, "image_model": IMAGE_MODEL}
+            "chat_model": CHAT_NAME, "image_model": IMG_ID, "image_repo": IMG["repo"]}
+
+
+def image_info(key: str, spec: dict) -> dict:
+    return {"id": key, "label": spec["label"], "repo": spec["repo"], "kind": spec["kind"],
+            "prompt_style": spec["prompt_style"], "max_prompt_words": spec["max_prompt_words"],
+            "default_steps": spec["steps"], "high_steps": spec["high_steps"],
+            "default_guidance": spec["guidance"], "distilled": spec["distilled"],
+            "supports_negative_prompt": spec["kind"] == "sdxl",
+            "max_pixels": min(spec["max_pixels"], MAX_PIXELS),
+            "qualities": ["fast", "high"], "high_refine": spec["refine"]}
 
 
 @app.get("/v1/models", dependencies=[Depends(require_key)])
 async def models():
+    img = image_info(IMG_ID, IMG)
     return {"object": "list", "data": [
         {"id": CHAT_NAME, "object": "model", "owned_by": "local"},
-        {"id": "image", "object": "model", "owned_by": "local"}]}
+        {"id": "image", "object": "model", "owned_by": "local", **img}],
+        "image": img,
+        "available_image_models": [k for k in IMAGE_MODELS if "-" not in k]}
 
 
 def _err(status, msg):
@@ -300,33 +396,81 @@ class ImageReq(BaseModel):
     negative_prompt: str = ""
     width: int = 1024
     height: int = 1024
-    steps: int = Field(25, ge=1, le=60)
-    guidance: float = Field(6.0, ge=0.0, le=20.0)
+    steps: int | None = Field(None, ge=1, le=60)       # None = model default
+    guidance: float | None = Field(None, ge=0.0, le=20.0)  # None = model default
     seed: int = -1          # explicit int; -1 = random
     n: int = Field(1, ge=1, le=4)
+    quality: str = "fast"   # "fast" | "high" (optional, old clients omit it)
     model: str | None = None
     response_format: str | None = None  # ignored: always b64_json
 
 
+def _fit(w, h, max_pixels):
+    w = max(256, min(2048, w)) // 8 * 8
+    h = max(256, min(2048, h)) // 8 * 8
+    while w * h > max_pixels:  # keep memory/time bounded, preserve aspect
+        w, h = max(256, (w * 9 // 10) // 8 * 8), max(256, (h * 9 // 10) // 8 * 8)
+    return w, h
+
+
+def _is_blank(img) -> bool:
+    ex = img.convert("RGB").getextrema()
+    return all(hi - lo < 2 for lo, hi in ex)
+
+
 def _generate_sync(req: ImageReq):
     import torch
-    w = max(256, min(2048, req.width)) // 8 * 8
-    h = max(256, min(2048, req.height)) // 8 * 8
-    while w * h > MAX_PIXELS:  # keep memory/time bounded, preserve aspect
-        w, h = max(256, (w * 9 // 10) // 8 * 8), max(256, (h * 9 // 10) // 8 * 8)
+    from PIL import Image
+    high = req.quality.lower() == "high"
+    kind = IMG["kind"]
+    max_px = min(IMG["max_pixels"], MAX_PIXELS)
+    refine = high and IMG["refine"]
+    # hires fix: render the base at <=1024-ish, then upscale x1.5 and refine at the final size
+    w, h = _fit(req.width, req.height, max_px)
+    if refine:
+        scale = 1.5
+        bw, bh = _fit(int(w / scale), int(h / scale), 1024 * 1024)
+        bw, bh = _fit(bw, bh, 1024 * 1024)
+        if bw * bh < 640 * 640:  # tiny request: no point refining, just render at that size
+            refine = False
+        else:
+            fw, fh = _fit(int(bw * scale), int(bh * scale), max_px)
+            fw, fh = fw // 8 * 8, fh // 8 * 8
+            w, h = bw, bh
+    steps = req.steps or (IMG["high_steps"] if high else IMG["steps"])
+    guidance = req.guidance if req.guidance is not None else IMG["guidance"]
+    if IMG["distilled"]:  # distilled models break with CFG / many steps: ignore client values
+        steps = min(max(steps, 1), IMG["max_steps"])
+        guidance = IMG["guidance"]
+        if req.steps is None or req.steps > IMG["max_steps"]:
+            steps = IMG["high_steps"] if high else IMG["steps"]
     seed = req.seed if req.seed >= 0 else int.from_bytes(os.urandom(4), "little")
+    gdev = IMG_DEVICE if not IMG["offload"] else "cpu"
     out, seeds = [], []
     for i in range(req.n):
         s = (seed + i) % (2**32)
-        g = torch.Generator(device=IMG_DEVICE).manual_seed(s)
-        img = gpu.pipe(prompt=req.prompt, negative_prompt=req.negative_prompt or None,
-                       width=w, height=h, num_inference_steps=req.steps,
-                       guidance_scale=req.guidance, generator=g).images[0]
+        g = torch.Generator(device=gdev).manual_seed(s)
+        kw = dict(prompt=req.prompt, width=w, height=h, num_inference_steps=steps,
+                  guidance_scale=guidance, generator=g)
+        if kind == "sdxl":
+            kw["negative_prompt"] = req.negative_prompt or None
+        img = gpu.pipe(**kw).images[0]
+        if _is_blank(img):
+            raise RuntimeError("the model returned a blank image (fp16 overflow?). "
+                               "Try IMAGE_DTYPE=bf16 or IMAGE_MODEL=sdxl")
+        if refine:
+            ref = gpu._refiner_sync()
+            up = img.resize((fw, fh), Image.LANCZOS)
+            g2 = torch.Generator(device=gdev).manual_seed(s)
+            # strength 0.35: keeps the composition, repaints fine detail (hands, faces, texture)
+            img = ref(prompt=req.prompt, negative_prompt=req.negative_prompt or None, image=up,
+                      strength=0.35, num_inference_steps=max(steps, 24),
+                      guidance_scale=guidance, generator=g2).images[0]
         buf = io.BytesIO()
         img.save(buf, format="PNG")
         out.append(base64.b64encode(buf.getvalue()).decode())
         seeds.append(s)
-    return out, seeds, w, h
+    return out, seeds, img.width, img.height, steps, refine
 
 
 @app.post("/v1/images/generations", dependencies=[Depends(require_key)])
@@ -334,7 +478,7 @@ async def images(req: ImageReq):
     async with gpu.image_guard():
         try:
             await gpu.ensure_image()
-            b64s, seeds, w, h = await asyncio.to_thread(_generate_sync, req)
+            b64s, seeds, w, h, steps, refined = await asyncio.to_thread(_generate_sync, req)
         except HTTPException as e:
             return _err(e.status_code, str(e.detail))
         except Exception as e:
@@ -342,7 +486,8 @@ async def images(req: ImageReq):
             return _err(500, f"image generation failed: {e}")
     return {"created": int(time.time()),
             "data": [{"b64_json": b, "seed": s} for b, s in zip(b64s, seeds)],
-            "width": w, "height": h}
+            "width": w, "height": h, "model": IMG_ID, "steps": steps,
+            "quality": "high" if req.quality.lower() == "high" else "fast", "refined": refined}
 
 
 if __name__ == "__main__":

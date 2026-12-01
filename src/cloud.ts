@@ -269,8 +269,40 @@ export type CloudImageOpts = {
   steps: number;
   guidance: number;
   seed: number;
+  quality?: 'fast' | 'high';
   outUri: string;
 };
+
+export type CloudImageInfo = { promptStyle: 'tags' | 'natural'; maxWords: number };
+const DEFAULT_INFO: CloudImageInfo = { promptStyle: 'tags', maxWords: 55 };
+const infoCache = new Map<string, CloudImageInfo>();
+
+/** Какой стиль промпта нужен активной модели картинок на сервере (/v1/models). Старый сервер: теги. */
+export async function cloudImageInfo(s: Settings, signal?: AbortSignal): Promise<CloudImageInfo> {
+  let t: { url: string; key: string };
+  try {
+    t = target(s);
+  } catch {
+    return DEFAULT_INFO;
+  }
+  const hit = infoCache.get(t.url);
+  if (hit) return hit;
+  try {
+    const r = await fetch(`${t.url}/v1/models`, { headers: { Authorization: `Bearer ${t.key}` }, signal });
+    if (!r.ok) return DEFAULT_INFO;
+    const j = await r.json();
+    const im = j?.image ?? j?.data?.find?.((m: any) => m?.id === 'image');
+    if (!im) return DEFAULT_INFO;
+    const info: CloudImageInfo = {
+      promptStyle: im.prompt_style === 'natural' ? 'natural' : 'tags',
+      maxWords: Math.max(20, Math.min(200, Number(im.max_prompt_words) || DEFAULT_INFO.maxWords)),
+    };
+    infoCache.set(t.url, info);
+    return info;
+  } catch {
+    return DEFAULT_INFO;
+  }
+}
 
 /** Генерация картинки в облаке; PNG сохраняется в outUri. Возвращает реальный seed. */
 export async function cloudDraw(
@@ -290,9 +322,11 @@ export async function cloudDraw(
         negative_prompt: o.negative,
         width: o.width,
         height: o.height,
-        steps: o.steps,
-        guidance: o.guidance,
+        // steps <= 0 / guidance < 0: не отправляем, сервер подставит значения модели
+        ...(o.steps > 0 ? { steps: o.steps } : {}),
+        ...(o.guidance >= 0 ? { guidance: o.guidance } : {}),
         seed: o.seed,
+        quality: o.quality ?? 'fast',
         n: 1,
       }),
     });

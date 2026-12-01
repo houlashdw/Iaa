@@ -56,8 +56,9 @@ export default function SettingsModal({ visible, settings, cloud = false, onClos
   const [cUrl, setCUrl] = useState(settings.cloudUrl);
   const [cKey, setCKey] = useState(settings.cloudKey);
   const [cSize, setCSize] = useState(String(settings.cloudSdSize));
-  const [cSteps, setCSteps] = useState(String(settings.cloudSdSteps));
-  const [cCfg, setCCfg] = useState(String(settings.cloudSdCfg));
+  const [cSteps, setCSteps] = useState(settings.cloudSdSteps > 0 ? String(settings.cloudSdSteps) : '');
+  const [cCfg, setCCfg] = useState(settings.cloudSdCfg < 0 ? '' : String(settings.cloudSdCfg));
+  const [cQuality, setCQuality] = useState<Settings['cloudQuality']>(settings.cloudQuality ?? 'fast');
 
   const field = (
     label: string,
@@ -86,8 +87,9 @@ export default function SettingsModal({ visible, settings, cloud = false, onClos
       cloudUrl: 'url' in nu ? nu.url : cUrl.trim(),
       cloudKey: cKey.trim(),
       cloudSdSize: Math.round(num(cSize, DEFAULT_SETTINGS.cloudSdSize, 512, 1536) / 64) * 64,
-      cloudSdSteps: Math.round(num(cSteps, DEFAULT_SETTINGS.cloudSdSteps, 1, 60)),
-      cloudSdCfg: num(cCfg, DEFAULT_SETTINGS.cloudSdCfg, 0, 20),
+      cloudSdSteps: cSteps.trim() === '' ? 0 : Math.round(num(cSteps, 0, 0, 60)),
+      cloudSdCfg: cCfg.trim() === '' ? -1 : num(cCfg, -1, 0, 20),
+      cloudQuality: cQuality,
       systemPrompt: sys,
       nCtx: Math.round(num(ctx, DEFAULT_SETTINGS.nCtx, 1024, 16384)),
       nThreads: Math.round(num(thr, DEFAULT_SETTINGS.nThreads, 1, 8)),
@@ -171,9 +173,27 @@ export default function SettingsModal({ visible, settings, cloud = false, onClos
             <Text style={[S.h2, { marginTop: 24 }]}>Облако</Text>
             <CloudFields url={cUrl} keyValue={cKey} setUrl={setCUrl} setKey={setCKey} />
             <Text style={[S.h2, { marginTop: 24 }]}>Рисование в облаке</Text>
-            {field('Размер картинки (px)', 'SDXL: 1024 по умолчанию (512–1536, кратно 64). Меньше = быстрее', cSize, setCSize)}
-            {field('Шаги', 'SDXL: 25 по умолчанию. Меньше = быстрее', cSteps, setCSteps)}
-            {field('CFG (следование описанию)', 'SDXL: около 6', cCfg, setCCfg)}
+            <Text style={[S.text, { marginTop: 12 }]}>Качество</Text>
+            <Text style={S.dim}>
+              Быстро: обычная генерация. Высокое: больше шагов, а для SDXL ещё увеличение и повторная
+              прорисовка деталей (руки, лица). Дольше в 1.5–3 раза.
+            </Text>
+            <View style={{ flexDirection: 'row', marginTop: 6 }}>
+              {(['fast', 'high'] as const).map((k) => (
+                <Pressable
+                  key={k}
+                  style={[S.btn2, { marginRight: 8 }, cQuality === k ? { borderColor: C.accent } : null]}
+                  onPress={() => setCQuality(k)}
+                >
+                  <Text style={[S.btn2Text, cQuality === k ? { color: C.accent } : null]}>
+                    {k === 'fast' ? 'Качество: быстро' : 'Качество: высокое'}
+                  </Text>
+                </Pressable>
+              ))}
+            </View>
+            {field('Размер картинки (px)', '1024 по умолчанию (512–1536, кратно 64). Меньше = быстрее', cSize, setCSize)}
+            {field('Шаги', 'Пусто = авто (подбирает сервер под модель). Менять только для SDXL', cSteps, setCSteps)}
+            {field('CFG (следование описанию)', 'Пусто = авто. FLUX/Z-Image игнорируют; SDXL: около 5–6', cCfg, setCCfg)}
           </>
         ) : (
           <>

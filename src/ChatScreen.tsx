@@ -20,6 +20,8 @@ import * as Sharing from 'expo-sharing';
 import {
   DRAW_STYLES,
   ENHANCER_MAX_CHARS,
+  CLOUD_ENHANCER_MAX_CHARS,
+  cloudEnhancerSystem,
   PROMPT_ENHANCER_SYSTEM,
   Settings,
   looksLikeEnglishPrompt,
@@ -34,7 +36,7 @@ import {
   unloadModel,
 } from './engine';
 import { cancelDrawing, drawImage, releaseDrawer } from './sd';
-import { CloudAborted, cloudChat, cloudDraw, composeCloudPrompt } from './cloud';
+import { CloudAborted, CloudImageInfo, cloudChat, cloudDraw, cloudImageInfo, composeCloudPrompt } from './cloud';
 import SettingsModal from './SettingsModal';
 import { C, S } from './theme';
 
@@ -302,6 +304,8 @@ export default function ChatScreen(p: Props) {
     phasePlan.current = { i: 0, n: (needEnhance ? 1 : 0) + (cloud ? 1 : 2) };
     await renderImage(asst.id, async () => {
       let prompt = request;
+      let info: CloudImageInfo = { promptStyle: 'tags', maxWords: 55 };
+      if (cloud) info = await cloudImageInfo(p.settings);
       if (needEnhance) {
         if (!cloud && !isLoaded()) {
           setStatus('Загружаю языковую модель для промпта…');
@@ -311,8 +315,8 @@ export default function ChatScreen(p: Props) {
         const enhHistory: ChatMsg[] = [{ id: 'enh', role: 'user', text: request, images: [] }];
         const enhSettings = {
           ...p.settings,
-          systemPrompt: PROMPT_ENHANCER_SYSTEM,
-          maxNewTokens: 100,
+          systemPrompt: cloud ? cloudEnhancerSystem(info.promptStyle, info.maxWords) : PROMPT_ENHANCER_SYSTEM,
+          maxNewTokens: cloud && info.promptStyle === 'natural' ? 220 : 100,
           temperature: 0.9,
         };
         let r: { text: string; stats: string };
@@ -329,12 +333,12 @@ export default function ChatScreen(p: Props) {
           .replace(/^["'\s]+|["'\s]+$/g, '')
           .replace(/\s*\n+\s*/g, ' ');
         const same = cleaned.toLowerCase() === request.trim().toLowerCase();
-        if (cleaned.length >= 8 && cleaned.length <= ENHANCER_MAX_CHARS && !same && !/^⚠/.test(cleaned)) {
+        if (cleaned.length >= 8 && cleaned.length <= (cloud ? CLOUD_ENHANCER_MAX_CHARS : ENHANCER_MAX_CHARS) && !same && !/^⚠/.test(cleaned)) {
           prompt = cleaned;
         }
       }
       const style = DRAW_STYLES.find((x) => x.id === p.settings.sdStyle) ?? DRAW_STYLES[0];
-      if (cloud) return composeCloudPrompt(prompt, style.suffix);
+      if (cloud) return composeCloudPrompt(prompt, style.suffix, info.maxWords);
       return style.suffix ? `${prompt}, ${style.suffix}` : prompt;
     });
   };
@@ -395,6 +399,7 @@ export default function ChatScreen(p: Props) {
             height: p.settings.cloudSdSize,
             steps: p.settings.cloudSdSteps,
             guidance: p.settings.cloudSdCfg,
+            quality: p.settings.cloudQuality,
             seed,
             outUri: out,
           },
@@ -636,7 +641,7 @@ export default function ChatScreen(p: Props) {
           {drawMode ? (
             <Pressable onPress={() => setEnhance((v) => !v)} style={{ marginBottom: 6 }}>
               <Text style={S.dim}>
-                🎨 Режим рисования ({cloud ? p.settings.cloudSdSize : p.settings.sdSize}px, {cloud ? p.settings.cloudSdSteps : p.settings.sdSteps} шагов). Модель
+                🎨 Режим рисования ({cloud ? p.settings.cloudSdSize : p.settings.sdSize}px, {cloud ? (p.settings.cloudSdSteps > 0 ? `${p.settings.cloudSdSteps} шагов` : 'авто-шаги') + (p.settings.cloudQuality === 'high' ? ', высокое качество' : '') : `${p.settings.sdSteps} шагов`}). Модель
                 пишет промпт за тебя: {enhance ? 'ВКЛ' : 'ВЫКЛ'} (нажми, чтобы переключить).
                 Готовый английский промпт (от 12 слов) пропускает этот шаг. Если выключено, пиши по-английски.
               </Text>

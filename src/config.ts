@@ -154,8 +154,32 @@ export const PROMPT_ENHANCER_SYSTEM =
   'Prompt: a young female samurai in red and black armor holding a katana, standing in a bamboo ' +
   'forest, misty morning light, calm fierce expression, medium shot from slightly below';
 
+/** Улучшатель для облачной модели: стиль промпта зависит от активной модели (/v1/models). */
+export function cloudEnhancerSystem(style: 'tags' | 'natural', maxWords: number): string {
+  if (style === 'tags') {
+    const w = Math.max(20, Math.min(maxWords - 10, 50));
+    return PROMPT_ENHANCER_SYSTEM.replace(/Stable Diffusion 1\.5 \/ 2\.1 \(CLIP text encoder, 77-token limit\)/, 'Stable Diffusion XL (77-token limit)').replace('at most 45 words', `at most ${w} words`);
+  }
+  const w = Math.max(30, Math.min(maxWords - 20, 80));
+  return (
+    'You are a prompt writer for a modern text-to-image model (FLUX / Z-Image) that understands natural language. ' +
+    "Turn the user's request (any language) into ONE English image description of 2-4 sentences, at most " +
+    `${w} words. Describe: the main subject with concrete details (pose, anatomy, clothing, expression, colors), ` +
+    'the setting, the lighting and mood, and the camera angle or composition, in plain flowing sentences. ' +
+    'Rules: exactly ONE main subject unless the user asks for more, say clearly how many people or objects there are; ' +
+    'show hands naturally (resting, holding something) and keep the pose simple; no negations ("no", "without"), ' +
+    'no tag lists, no words like "masterpiece" or "8k" (the style is added separately); no text in the image. ' +
+    'Output ONLY the description, no quotes, no explanations.\n\n' +
+    'Example:\nUser: кошка на подоконнике\n' +
+    'Description: A fluffy ginger cat is curled up asleep on a wooden windowsill. Rain streaks the window behind it ' +
+    'and a warm lamp lights the room softly. Low side-angle view, cozy evening mood.'
+  );
+}
+
 /** Допустимая длина ответа улучшателя (иначе берём исходный запрос). */
 export const ENHANCER_MAX_CHARS = 420;
+/** То же для облака: описания для FLUX/Z-Image длиннее. */
+export const CLOUD_ENHANCER_MAX_CHARS = 900;
 
 /** Прежнее значение imageMaxTokens по умолчанию (для миграции настроек). */
 export const OLD_DEFAULT_IMAGE_TOKENS = 512;
@@ -195,6 +219,7 @@ export type Settings = {
   cloudSdSize: number;
   cloudSdSteps: number;
   cloudSdCfg: number;
+  cloudQuality: 'fast' | 'high'; // «быстро» / «высокое» (hires-проход на сервере)
 };
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -220,6 +245,7 @@ export const DEFAULT_SETTINGS: Settings = {
   cloudUrl: '',
   cloudKey: '',
   cloudSdSize: 1024,
-  cloudSdSteps: 25,
-  cloudSdCfg: 6,
+  cloudSdSteps: 0, // 0 = по умолчанию для модели на сервере
+  cloudSdCfg: -1, // <0 = по умолчанию для модели на сервере
+  cloudQuality: 'fast',
 };

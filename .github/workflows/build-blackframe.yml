@@ -1,0 +1,38 @@
+name: Build BlackFrame
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [blackframe]
+    paths:
+      - 'blackframe/**'
+      - '.github/workflows/build-blackframe.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.9
+      - name: Build debug APK
+        working-directory: blackframe
+        run: gradle assembleDebug --no-daemon --stacktrace
+      - name: Publish APK to Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp blackframe/app/build/outputs/apk/debug/app-debug.apk BlackFrame.apk
+          gh release create "blackframe-${{ github.run_number }}" BlackFrame.apk \
+            --target "${{ github.sha }}" \
+            --title "BlackFrame #${{ github.run_number }}" \
+            --notes "Debug-signed APK for Чёрный кадр. Allow unknown sources to install."
